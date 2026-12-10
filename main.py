@@ -1,12 +1,21 @@
 """Slope & Snapback — a deterministic paper-trading bot for the pump.fun replay.
 
-Idea: most new pump.fun coins bleed out, a few run hard. This bot waits for a coin
-to prove it is alive (several distinct buyers pushing real SOL in over a short
-window, price climbing and holding near its window high), then buys a small probe
-and only scales in while the tape keeps confirming. Winners are harvested in
-stages (half at +50%, half of the rest at +200%) while losers are cut fast with a
-hard stop, a trailing stop and a fade exit. A separate tiny probe lane keeps the
-run above the 20-coin guardrail even in quiet stretches.
+Two lanes, one bot. Most new pump.fun coins bleed out and a few run hard, so:
+
+* Grind lane: wait for a coin to prove it is alive (many distinct buyers
+  pushing real SOL in over a short window, price climbing and holding near its
+  window high), buy a small probe, scale in only while the tape keeps
+  confirming, and harvest winners in stages (half at +20%, half of the rest
+  at +100%) while losers are cut fast with a hard stop, a trailing stop and a
+  fade exit.
+* Lottery lane: when a coin's real SOL first crosses 18 SOL while still
+  climbing, about one in five such coins goes on to complete the curve
+  (median ~4x from there on the dev window, mean ~1.1x even counting the
+  losers), so buy one small ticket and hold it with a very wide stop — the
+  completions pay for the many tickets that bleed out.
+
+A separate tiny probe lane keeps the run above the 20-coin guardrail even in
+quiet stretches.
 
 Everything is deterministic: no clock, no environment, no unseeded randomness.
 Iteration is only over insertion-ordered dicts/lists fed by the batch stream;
@@ -41,8 +50,8 @@ MIN_RQ_SOL = 3.0       # real SOL in the curve at entry, lower bound
 MAX_RQ_SOL = 60.0      # upper bound: leave room before completion (~85 SOL)
 MIN_BUYS = 10          # buy trades inside the window
 MIN_BUYERS = 8         # distinct buying wallets inside the window
-MIN_NET_SOL = 1.0      # net SOL in (buys minus sells) over the window
-MIN_UP = 0.15          # price rise over the window, lower bound
+MIN_NET_SOL = 1.5      # net SOL in (buys minus sells) over the window
+MIN_UP = 0.20          # price rise over the window, lower bound
 MAX_UP = 1.00          # price rise over the window, upper bound
 NEAR_HIGH = 0.98       # price now must be at least this share of window high
 MAX_TOP_SHARE = 0.45   # largest single buyer at most this share of buy SOL
@@ -58,9 +67,24 @@ ADD_IF_UP = 0.05       # add only while the position is up at least this much
 ADD_NET_SOL = 0.5      # add only while net SOL over the window is at least this
 MIN_BUY_SOL = 0.01     # smallest buy worth sending
 MAX_EXPOSURE_SOL = 3.0  # most SOL at cost across all main positions at once
-MAX_MAIN = 4           # most main positions open at once (5th slot is probes)
+MAX_MAIN = 3           # most grind positions open at once (2 slots are lottery)
 BUY_SLIP_BPS = 1000
 SELL_SLIP_BPS = 10000
+
+# ---- lottery lane ------------------------------------------------------------
+# Buy one small ticket when a coin's real SOL first crosses LOTTERY_RQ_SOL
+# while still climbing. Dev-window base rates: of coins that reach 20 SOL of
+# real reserves, ~21% complete (median ~3.9x from there); of those that reach
+# 15, ~14% complete. The ticket is held with a very wide stop because
+# completers dip hard on the way up; the completions pay for the bleed-outs.
+LOTTERY_RQ_SOL = 18.0
+LOTTERY_MAX_RQ_SOL = 60.0
+LOTTERY_SOL = 0.02
+LOTTERY_MAX_OPEN = 2
+LOTTERY_STOP = 0.35    # sell all when value falls below this share of cost
+LOTTERY_TRAIL_ARM = 2.00  # trailing stop arms once value reaches this multiple
+LOTTERY_TRAIL = 0.75   # ... then sell all below this share of peak
+LOTTERY_LOOKBACK = 300  # slots; price must not be below its price back then
 
 # ---- exits ------------------------------------------------------------------
 # Grind the winners in stages instead of waiting for a rare +50%: half off at
@@ -129,6 +153,8 @@ class Held:
 # ---- module state -----------------------------------------------------------
 tapes = {}          # mint -> Tape, first-seen order
 held = {}           # mint -> Held
+lottery = {}        # mint -> {"opened": slot, "cost": lamports, "peak": lamports}
+lottery_tried = set()  # mints already given one lottery ticket; membership only
 probes = {}         # mint -> {"opened": slot, "cost": lamports}
 sent = {}           # client_id -> (mint, side, quote_lamports)
 my_fills = 0
@@ -236,6 +262,9 @@ def on_batch(state, batch):
             if h is not None:
                 h.cost += int(f["quote_lamports"])
                 h.invested += int(f["quote_lamports"])
+            lo = lottery.get(info[0])
+            if lo is not None:
+                lo["cost"] += int(f["quote_lamports"])
             p = probes.get(info[0])
             if p is not None:
                 p["cost"] += int(f["quote_lamports"])
@@ -366,6 +395,38 @@ def on_batch(state, batch):
                          "max_slippage_bps": SELL_SLIP_BPS}):
                     h.exiting = True
 
+    # --- lottery exits: wide stop, then trail the peak once it doubles -------
+    for mint in list(lottery.keys()):
+        lo = lottery[mint]
+        pos = state.positions.get(mint)
+        curve = state.curves.get(mint)
+        if pos is None:
+            if mint not in pending_by_mint:
+                del lottery[mint]
+                tape_of(mint).last_exit = now
+            continue
+        if curve is None or curve.complete or mint in pending_by_mint:
+            continue
+        if lo["cost"] <= 0:
+            continue
+        res = curve_reserves(mint)
+        if res is None:
+            continue
+        vt, vq, _rq = res
+        value = value_lamports(int(pos.token_amount), vt, vq, tx)
+        if value > lo["peak"]:
+            lo["peak"] = value
+        sell = False
+        if value < int(lo["cost"] * LOTTERY_STOP):
+            sell = True
+        elif (lo["peak"] >= int(lo["cost"] * LOTTERY_TRAIL_ARM)
+                and value < int(lo["peak"] * LOTTERY_TRAIL)):
+            sell = True
+        if sell:
+            push({"side": "sell", "mint": mint,
+                  "token_amount": int(pos.token_amount),
+                  "max_slippage_bps": SELL_SLIP_BPS})
+
     # --- probe exits: sell the whole probe as soon as it resolves ------------
     for mint in list(probes.keys()):
         p = probes[mint]
@@ -456,6 +517,57 @@ def on_batch(state, batch):
                 slots_left -= 1
             else:
                 h.last_add_price = price
+
+    # --- lottery entries: one small ticket per coin crossing 18 SOL ---------
+    for mint in traded:
+        if len(orders) >= cap_orders:
+            break
+        if (mint in held or mint in lottery or mint in probes
+                or mint in pending_by_mint or mint in lottery_tried):
+            continue
+        if len(lottery) >= LOTTERY_MAX_OPEN or slots_left <= 0:
+            break
+        curve = state.curves.get(mint)
+        if curve is None or curve.complete:
+            continue
+        res = curve_reserves(mint)
+        if res is None:
+            continue
+        vt, vq, rq_lamports = res
+        rq_sol = rq_lamports / LAM
+        if rq_sol < LOTTERY_RQ_SOL or rq_sol > LOTTERY_MAX_RQ_SOL:
+            continue
+        t = tapes[mint]
+        if len(t.trades) < 3:
+            continue
+        # Still climbing: price now at least its price LOTTERY_LOOKBACK ago.
+        price_now = None
+        price_then = None
+        for (slot, _b, _s, _u, pr) in reversed(t.trades):
+            if price_now is None:
+                price_now = pr
+            if slot <= now - LOTTERY_LOOKBACK:
+                price_then = pr
+                break
+        if price_now is None:
+            continue
+        if price_then is None:
+            price_then = t.trades[0][4]
+        if price_now < price_then:
+            continue
+        cap_sol = state.max_buy_lamports(mint) / LAM
+        amount = min(cap_sol, LOTTERY_SOL)
+        if amount > (free - tx) / LAM:
+            amount = (free - tx) / LAM
+        if amount < MIN_BUY_SOL:
+            continue
+        lamports = int(amount * LAM)
+        if push({"side": "buy", "mint": mint, "quote_lamports": lamports,
+                 "max_slippage_bps": BUY_SLIP_BPS}):
+            lottery[mint] = {"opened": now, "cost": 0, "peak": 0}
+            lottery_tried.add(mint)
+            free -= lamports + tx
+            slots_left -= 1
 
     # --- guardrail pacing: open a probe when coins/fills lag the pace --------
     if (len(probes) < MAX_PROBES and slots_left > 0

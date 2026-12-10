@@ -30,53 +30,65 @@ FEE_BPS = 125
 TX_SOL = 0.000105  # base 5000 + priority 100000 lamports, per order
 
 # ---- entry signal -----------------------------------------------------------
+# Tuned on the dev window (128k events, 1222 mints): raw momentum entries are
+# only faintly positive before fees (+2% gross at TP+20%/SL-10%), and the
+# round trip costs ~2.6-3.2% of a small stake, so entries must be rare and
+# strong — breadth, inflow and acceleration filters on top of the price rise —
+# and stakes big enough that the fixed tx fee stops dominating.
 WINDOW = 90            # entry lookback, slots
 MIN_AGE = 900          # slots since CreateEvent before an entry is allowed
 MIN_RQ_SOL = 3.0       # real SOL in the curve at entry, lower bound
 MAX_RQ_SOL = 60.0      # upper bound: leave room before completion (~85 SOL)
-MIN_BUYS = 8           # buy trades inside the window
-MIN_BUYERS = 6         # distinct buying wallets inside the window
-MIN_NET_SOL = 0.6      # net SOL in (buys minus sells) over the window
-MIN_UP = 0.08          # price rise over the window, lower bound
-MAX_UP = 1.50          # price rise over the window, upper bound
-NEAR_HIGH = 0.97       # price now must be at least this share of window high
+MIN_BUYS = 10          # buy trades inside the window
+MIN_BUYERS = 8         # distinct buying wallets inside the window
+MIN_NET_SOL = 1.0      # net SOL in (buys minus sells) over the window
+MIN_UP = 0.15          # price rise over the window, lower bound
+MAX_UP = 1.00          # price rise over the window, upper bound
+NEAR_HIGH = 0.98       # price now must be at least this share of window high
 MAX_TOP_SHARE = 0.45   # largest single buyer at most this share of buy SOL
 COOLDOWN = 600         # slots to wait after an exit before re-entering a mint
 MAX_ENTRIES = 2        # most entries per mint over the run
 
 # ---- sizing -----------------------------------------------------------------
-FIRST_SOL = 0.03       # first buy of a position
-ADD_SOL = 0.03         # each scale-in buy
-MAX_STAKE_SOL = 0.15   # most SOL into one position
-ADD_STEP = 0.08        # add only once price is this far above the last buy
-ADD_IF_UP = 0.02       # add only while the position is up at least this much
-ADD_NET_SOL = 0.3      # add only while net SOL over the window is at least this
+FIRST_SOL = 0.05       # first buy of a position
+ADD_SOL = 0.05         # each scale-in buy
+MAX_STAKE_SOL = 0.20   # most SOL into one position
+ADD_STEP = 0.10        # add only once price is this far above the last buy
+ADD_IF_UP = 0.05       # add only while the position is up at least this much
+ADD_NET_SOL = 0.5      # add only while net SOL over the window is at least this
 MIN_BUY_SOL = 0.01     # smallest buy worth sending
-MAX_EXPOSURE_SOL = 2.0  # most SOL at cost across all main positions at once
+MAX_EXPOSURE_SOL = 3.0  # most SOL at cost across all main positions at once
 MAX_MAIN = 4           # most main positions open at once (5th slot is probes)
 BUY_SLIP_BPS = 1000
 SELL_SLIP_BPS = 10000
 
 # ---- exits ------------------------------------------------------------------
-STOP_LOSS = 0.85       # sell all when value falls below this share of cost
-TP1 = 1.50             # sell half the tokens at this multiple of cost
-TP2 = 3.00             # sell half of what is left at this multiple
-TRAIL_ARM = 1.25       # trailing stop arms once value reaches this multiple
-TRAIL = 0.80           # ... then sell all when value falls below this share of peak
-MAX_HOLD = 2400        # slots; then exit unless up at least HOLD_IF_UP
+# Grind the winners in stages instead of waiting for a rare +50%: half off at
+# +20%, half of the rest at +100%, the remainder rides a trailing stop.
+STOP_LOSS = 0.90       # sell all when value falls below this share of cost
+TP1 = 1.20             # sell half the tokens at this multiple of cost
+TP2 = 2.00             # sell half of what is left at this multiple
+TRAIL_ARM = 1.20       # trailing stop arms once value reaches this multiple
+TRAIL = 0.85           # ... then sell all when value falls below this share of peak
+MAX_HOLD = 1800        # slots; then exit unless up at least HOLD_IF_UP
 HOLD_IF_UP = 0.15
 FADE_WINDOW = 60       # slots; exit when net SOL over it falls below -FADE_SOL
-FADE_SOL = 0.4
+FADE_SOL = 0.3
 BIG_SELL_SOL = 1.0     # exit on any single recorded sell of at least this
 
 # ---- guardrail probes -------------------------------------------------------
-TARGET_COINS = 25
-TARGET_FILLS = 100
+# Probes exist only to keep the run above the 20-coin guardrail, and a probe
+# round trip costs ~3.5% of its small stake, so they fire only when the coin
+# count is genuinely behind pace, and only into an uptrend — never into a
+# falling tape. Main entries alone usually cover the guardrail.
+TARGET_COINS = 20
+TARGET_FILLS = 80
 PACE_SECS = 21600      # 6h window, in block seconds
 PROBE_SOL = 0.02
-PROBE_TP = 1.06        # sell a probe when it is up this much
-PROBE_SL = 0.92        # ... or down this much
+PROBE_TP = 1.10        # sell a probe when it is up this much
+PROBE_SL = 0.94        # ... or down this much
 PROBE_MAX_HOLD = 900   # slots
+PROBE_MIN_UP = 0.03    # probe only when price is up this much over 60 slots
 MAX_PROBES = 1
 
 KEEP = 1600            # slots of tape kept per mint
@@ -471,6 +483,20 @@ def on_batch(state, batch):
                     continue
                 t = tapes[mint]
                 if len(t.trades) < 3:
+                    continue
+                # Probe only into an uptrend: price now above its 60-slot-ago
+                # price, so the probe is not catching a falling knife.
+                price_now = None
+                price_then = None
+                for (slot, _b, _s, _u, pr) in reversed(t.trades):
+                    if price_now is None:
+                        price_now = pr
+                    if slot <= now - 60:
+                        price_then = pr
+                        break
+                if price_now is None or price_then is None:
+                    continue
+                if price_now < price_then * (1 + PROBE_MIN_UP):
                     continue
                 if free < int(PROBE_SOL * LAM) + 2 * tx:
                     break

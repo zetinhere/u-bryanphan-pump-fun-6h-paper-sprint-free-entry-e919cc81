@@ -50,8 +50,8 @@ MIN_RQ_SOL = 3.0       # real SOL in the curve at entry, lower bound
 MAX_RQ_SOL = 60.0      # upper bound: leave room before completion (~85 SOL)
 MIN_BUYS = 10          # buy trades inside the window
 MIN_BUYERS = 8         # distinct buying wallets inside the window
-MIN_NET_SOL = 2.0      # net SOL in (buys minus sells) over the window
-MIN_UP = 0.25          # price rise over the window, lower bound
+MIN_NET_SOL = 1.5      # net SOL in (buys minus sells) over the window
+MIN_UP = 0.20          # price rise over the window, lower bound
 MAX_UP = 1.00          # price rise over the window, upper bound
 NEAR_HIGH = 0.98       # price now must be at least this share of window high
 MAX_TOP_SHARE = 0.45   # largest single buyer at most this share of buy SOL
@@ -66,8 +66,8 @@ ADD_STEP = 0.10        # add only once price is this far above the last buy
 ADD_IF_UP = 0.05       # add only while the position is up at least this much
 ADD_NET_SOL = 0.5      # add only while net SOL over the window is at least this
 MIN_BUY_SOL = 0.01     # smallest buy worth sending
-MAX_EXPOSURE_SOL = 2.0  # most SOL at cost across all main positions at once
-MAX_MAIN = 2           # most grind positions open at once (rest are lottery)
+MAX_EXPOSURE_SOL = 3.0  # most SOL at cost across all main positions at once
+MAX_MAIN = 3           # most grind positions open at once (2 slots are lottery)
 BUY_SLIP_BPS = 1000
 SELL_SLIP_BPS = 10000
 
@@ -77,12 +77,10 @@ SELL_SLIP_BPS = 10000
 # real reserves, ~21% complete (median ~3.9x from there); of those that reach
 # 15, ~14% complete. The ticket is held with a very wide stop because
 # completers dip hard on the way up; the completions pay for the bleed-outs.
-# The grind lane burns fees on faintly-positive momentum, so v4 shifts weight
-# here: a lower crossing, a bigger ticket, more tickets open at once.
-LOTTERY_RQ_SOL = 15.0
+LOTTERY_RQ_SOL = 18.0
 LOTTERY_MAX_RQ_SOL = 60.0
-LOTTERY_SOL = 0.03
-LOTTERY_MAX_OPEN = 3
+LOTTERY_SOL = 0.02
+LOTTERY_MAX_OPEN = 2
 LOTTERY_STOP = 0.35    # sell all when value falls below this share of cost
 LOTTERY_TRAIL_ARM = 2.00  # trailing stop arms once value reaches this multiple
 LOTTERY_TRAIL = 0.75   # ... then sell all below this share of peak
